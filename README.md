@@ -79,6 +79,10 @@ Provide your kubeconfig path explicitly:
 ./01cloud-jobs --kubeconfig=$HOME/.kube/config
 ```
 
+> **GKE:** client-go no longer bundles the GCP auth plugin. For GKE kubeconfigs, install
+> [`gke-gcloud-auth-plugin`](https://cloud.google.com/kubernetes-engine/docs/how-to/cluster-access-for-kubectl#install_plugin)
+> (`gcloud components install gke-gcloud-auth-plugin`).
+
 ### Inside the Cluster
 
 When running inside a Kubernetes pod (using in-cluster service account tokens), the `--kubeconfig` flag can be omitted:
