@@ -21,7 +21,7 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log"
+	"sync"
 	"time"
 
 	"github.com/berrybytes/01cloud-jobs/helper"
@@ -35,6 +35,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -56,9 +57,14 @@ const (
 	// MessageResourceExists is the message used for Events when a resource
 	// fails to sync due to a Deployment already existing
 	MessageResourceExists = "Resource %q already exists and is not managed by Foo"
-	// MessageResourceSynced is the message used for an Event fired when a Foo
-	// is synced successfully
-	MessageResourceSynced = "Foo synced successfully"
+	// MessageResourceSynced is the message used for an Event fired when log
+	// collection starts for a job pod
+	MessageResourceSynced = "Log collection started"
+
+	// jobTypeAnnotation marks pods whose logs this controller ships.
+	jobTypeAnnotation = "io.kubernetes.job/type"
+	jobTypeJob        = "01cloud-jobs"
+	jobTypeSchedule   = "01cloud-schedule"
 )
 
 // Controller is the controller implementation for Watching logs
@@ -77,6 +83,17 @@ type Controller struct {
 	// recorder is an event recorder for recording Event resources to the
 	// Kubernetes API.
 	recorder record.EventRecorder
+
+	// inFlight holds the keys of pods whose logs are currently being
+	// collected, so repeated events for the same pod do not start a second
+	// collector.
+	inFlight sync.Map
+
+	// startLogCollection opens a watch on the pod and returns it. It is a
+	// field so tests can replace it.
+	startLogCollection func(ctx context.Context, pod *corev1.Pod) (watch.Interface, error)
+	// collectLogs waits for the pod to finish and ships its logs.
+	collectLogs func(pod *corev1.Pod, ref *metav1.OwnerReference, owner string, w watch.Interface)
 }
 
 // NewController returns a new log controller
@@ -99,6 +116,8 @@ func NewController(
 		),
 		recorder: recorder,
 	}
+	controller.startLogCollection = controller.watchPod
+	controller.collectLogs = controller.GetLogs
 
 	klog.Info("Setting up event handlers")
 	podInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -187,88 +206,105 @@ func (c *Controller) processNextWorkItem() bool {
 	return true
 }
 
-// syncHandler compares the actual state with the desired, and attempts to
-// converge the two. It then updates the Status block of the Foo resource
-// with the current status of the resource.
+// syncHandler handles a single pod key taken off the workqueue. It looks the
+// pod up in the informer cache, and if it is a 01cloud job pod that is not
+// already being handled, opens a watch on it and starts shipping its logs in
+// the background. Errors are returned so the key is requeued with back-off.
 func (c *Controller) syncHandler(key string) error {
-	// Convert the namespace/name string into a distinct namespace and name
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("invalid resource key: %s", key))
 		return nil
 	}
 
-	// Get the Foo resource with this namespace/name
-	foo, err := c.podLister.Pods(namespace).Get(name)
+	pod, err := c.podLister.Pods(namespace).Get(name)
 	if err != nil {
-		// The Foo resource may no longer exist, in which case we stop
-		// processing.
+		// The pod may no longer exist, in which case we stop processing.
 		if errors.IsNotFound(err) {
-			utilruntime.HandleError(fmt.Errorf("foo '%s' in work queue no longer exists", key))
+			klog.V(4).Infof("pod '%s' in work queue no longer exists", key)
 			return nil
 		}
-
 		return err
 	}
-	c.recorder.Event(foo, corev1.EventTypeNormal, SuccessSynced, MessageResourceSynced)
+
+	ownerRef, owner, ok := jobOwner(pod)
+	if !ok {
+		return nil
+	}
+
+	if _, loaded := c.inFlight.LoadOrStore(key, struct{}{}); loaded {
+		return nil
+	}
+
+	w, err := c.startLogCollection(context.Background(), pod)
+	if err != nil {
+		c.inFlight.Delete(key)
+		return fmt.Errorf("watching pod %s: %w", key, err)
+	}
+
+	klog.Infof("Collecting logs for pod '%s' of %s '%s'", key, ownerRef.Kind, ownerRef.Name)
+	c.recorder.Event(pod, corev1.EventTypeNormal, SuccessSynced, MessageResourceSynced)
+	go func() {
+		defer c.inFlight.Delete(key)
+		defer utilruntime.HandleCrash()
+		c.collectLogs(pod, ownerRef, owner, w)
+	}()
 	return nil
 }
 
-// handleObject will take any resource implementing metav1.Object and attempt
-// to find the Foo resource that 'owns' it. It does this by looking at the
-// objects metadata.ownerReferences field for an appropriate OwnerReference.
-// It then enqueues that Foo resource to be processed. If the object does not
-// have an appropriate OwnerReference, it will simply be skipped.
-func (c *Controller) handleObject(obj interface{}) {
-	var object metav1.Object
-	var ok bool
-	if object, ok = obj.(metav1.Object); !ok {
-		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
-		if !ok {
-			utilruntime.HandleError(fmt.Errorf("error decoding object, invalid type"))
-			return
-		}
-		object, ok = tombstone.Obj.(metav1.Object)
-		if !ok {
-			utilruntime.HandleError(fmt.Errorf("error decoding object tombstone, invalid type"))
-			return
-		}
-		klog.V(4).Infof("Recovered deleted object '%s' from tombstone", object.GetName())
+// jobOwner reports whether the pod is a 01cloud job pod. It returns the pod's
+// controlling Job reference and the owner name logs are stored under.
+func jobOwner(pod *corev1.Pod) (*metav1.OwnerReference, string, bool) {
+	ownerRef := metav1.GetControllerOf(pod)
+	if ownerRef == nil || ownerRef.Kind != "Job" {
+		return nil, "", false
 	}
-
-	if ownerRef := metav1.GetControllerOf(object); ownerRef != nil {
-		// If this object is not owned by a Foo, we should not do anything more
-		// with it.
-		if ownerRef.Kind != "Job" {
-			return
+	switch pod.Annotations[jobTypeAnnotation] {
+	case jobTypeJob:
+		if len(pod.Spec.Containers) == 0 {
+			return nil, "", false
 		}
-		pod, err := c.podLister.Pods(object.GetNamespace()).Get(object.GetName())
-
-		if err != nil {
-			fmt.Printf("err not nil")
-			klog.V(4).Infof("ignoring orphaned object '%s' of pod '%s'", object.GetSelfLink(), ownerRef.Name)
-			return
-		}
-		if data, ok := pod.Annotations["io.kubernetes.job/type"]; ok && data == "01cloud-jobs" || data == "01cloud-schedule" {
-			owner := pod.Spec.Containers[0].Name
-			if data == "01cloud-schedule" {
-				owner = pod.Namespace + "-schedule"
-			}
-			fmt.Printf("\n\nngot the job%v", ownerRef.Name)
-			go c.GetLogs(pod, ownerRef, owner)
-		}
-		return
+		return ownerRef, pod.Spec.Containers[0].Name, true
+	case jobTypeSchedule:
+		return ownerRef, pod.Namespace + "-schedule", true
+	default:
+		return nil, "", false
 	}
 }
 
-func (c *Controller) GetLogs(pod *corev1.Pod, ref *metav1.OwnerReference, owner string) {
-	ctx := context.Background()
-	watch, err := c.kubeclientset.CoreV1().Pods(pod.Namespace).Watch(ctx, metav1.ListOptions{
-		FieldSelector: fields.ParseSelectorOrDie(fmt.Sprintf("metadata.name=%s", pod.Name)).String(),
-	})
-	if err != nil {
-		log.Fatal(err.Error())
+// handleObject is the informer event handler. It filters for 01cloud job pods
+// and enqueues their namespace/name key for the workers to process.
+func (c *Controller) handleObject(obj interface{}) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
 	}
+	pod, ok := obj.(*corev1.Pod)
+	if !ok {
+		utilruntime.HandleError(fmt.Errorf("error decoding object, invalid type %T", obj))
+		return
+	}
+	if _, _, ok := jobOwner(pod); !ok {
+		return
+	}
+	key, err := cache.MetaNamespaceKeyFunc(pod)
+	if err != nil {
+		utilruntime.HandleError(err)
+		return
+	}
+	c.workqueue.Add(key)
+}
+
+// watchPod opens a watch on a single pod.
+func (c *Controller) watchPod(ctx context.Context, pod *corev1.Pod) (watch.Interface, error) {
+	return c.kubeclientset.CoreV1().Pods(pod.Namespace).Watch(ctx, metav1.ListOptions{
+		FieldSelector: fields.OneTermEqualSelector("metadata.name", pod.Name).String(),
+	})
+}
+
+// GetLogs waits on the pod watch until the pod finishes or fails, then reads
+// its logs and ships them to the 01cloud API.
+func (c *Controller) GetLogs(pod *corev1.Pod, ref *metav1.OwnerReference, owner string, watch watch.Interface) {
+	ctx := context.Background()
 	status := "Error"
 	for event := range watch.ResultChan() {
 		p, ok := event.Object.(*corev1.Pod)

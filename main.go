@@ -18,7 +18,6 @@ package main
 
 import (
 	"flag"
-	"fmt"
 	"log"
 	"time"
 
@@ -69,12 +68,10 @@ func main() {
 }
 
 func init() {
-	var err error
-	err = godotenv.Load()
-	if err != nil {
-		log.Fatalf("Error getting env, not comming through %v", err)
-	} else {
-		fmt.Println("We are getting the env values")
+	// A .env file is optional: in a cluster the variables come from the
+	// pod environment.
+	if err := godotenv.Load(); err != nil {
+		log.Printf("No .env file loaded, using process environment: %v", err)
 	}
 
 	flag.StringVar(&kubeconfig, "kubeconfig", "", "Path to a kubeconfig. Only required if out-of-cluster.")
