@@ -1,11 +1,11 @@
 name: 5. Notification (Github-Event)
 
-
-permissions:
-  issues: write
-  pull-requests: write
-  contents: read
-
+# Self-contained: this repository is public, so it cannot call reusable
+# workflows from the private berrybytes/actions repository.
+#
+# All event fields (titles, branch names, logins) are untrusted in a public
+# repo. They are passed to the script only through environment variables and
+# JSON-encoded with jq, never interpolated into shell code.
 
 on:
   issues:
@@ -19,10 +19,122 @@ on:
   pull_request_review_comment:
     types: [created, edited]
 
+permissions:
+  contents: read
+
 jobs:
   notify:
-    uses: berrybytes/actions/.github/workflows/notifications.yaml@main
-    secrets:
-      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
-      SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
-      GOOGLE_CHAT_WEBHOOK: ${{ secrets.GOOGLE_CHAT_WEBHOOK }}
+    runs-on: ubuntu-latest
+    # Fork PRs get no secrets, so there is nothing to send with.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - name: Build message
+        env:
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          REPO: ${{ github.repository }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_USER: ${{ github.event.issue.user.login }}
+          ISSUE_STATE: ${{ github.event.issue.state }}
+          ISSUE_IS_PR: ${{ github.event.issue.pull_request != null }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_USER: ${{ github.event.pull_request.user.login }}
+          PR_STATE: ${{ github.event.pull_request.state }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+          PR_SOURCE: ${{ github.event.pull_request.head.ref }}
+          PR_TARGET: ${{ github.event.pull_request.base.ref }}
+          REVIEW_URL: ${{ github.event.review.html_url }}
+          REVIEW_USER: ${{ github.event.review.user.login }}
+          REVIEW_STATE: ${{ github.event.review.state }}
+          COMMENT_URL: ${{ github.event.comment.html_url }}
+          COMMENT_USER: ${{ github.event.comment.user.login }}
+        run: |
+          set -euo pipefail
+          NUMBER="N/A"; USER_LOGIN="$ACTOR"; STATE="N/A"; URL="$REPO_URL"
+          case "$EVENT" in
+            issues)
+              TITLE="Issue $ACTION: $ISSUE_TITLE"; URL="$ISSUE_URL"; NUMBER="$ISSUE_NUMBER"
+              USER_LOGIN="$ISSUE_USER"; STATE="$ISSUE_STATE"; EMOJI="🐛"
+              DESCRIPTION="Issue #$NUMBER by $USER_LOGIN" ;;
+            pull_request)
+              URL="$PR_URL"; NUMBER="$PR_NUMBER"; USER_LOGIN="$PR_USER"; STATE="$PR_STATE"
+              if [ "$ACTION" = "closed" ] && [ "$PR_MERGED" = "true" ]; then
+                TITLE="PR merged: $PR_TITLE"; EMOJI="✅"; STATE="merged"
+              elif [ "$ACTION" = "closed" ]; then
+                TITLE="PR closed: $PR_TITLE"; EMOJI="❌"
+              else
+                TITLE="PR $ACTION: $PR_TITLE"; EMOJI="🔀"
+              fi
+              DESCRIPTION="PR #$NUMBER by $USER_LOGIN: $PR_SOURCE → $PR_TARGET" ;;
+            pull_request_review)
+              TITLE="PR Review: $PR_TITLE"; URL="$REVIEW_URL"; NUMBER="$PR_NUMBER"
+              USER_LOGIN="$REVIEW_USER"; STATE="$REVIEW_STATE"; EMOJI="👀"
+              DESCRIPTION="Review by $USER_LOGIN on PR #$NUMBER" ;;
+            issue_comment)
+              URL="$COMMENT_URL"; NUMBER="$ISSUE_NUMBER"; USER_LOGIN="$COMMENT_USER"; STATE="commented"; EMOJI="💬"
+              if [ "$ISSUE_IS_PR" = "true" ]; then TITLE="Comment on PR: $ISSUE_TITLE"; else TITLE="Comment on Issue: $ISSUE_TITLE"; fi
+              DESCRIPTION="Comment by $USER_LOGIN on #$NUMBER" ;;
+            pull_request_review_comment)
+              TITLE="Comment on PR: $PR_TITLE"; URL="$COMMENT_URL"; NUMBER="$PR_NUMBER"
+              USER_LOGIN="$COMMENT_USER"; STATE="commented"; EMOJI="💬"
+              DESCRIPTION="Review comment by $USER_LOGIN on PR #$NUMBER" ;;
+            *)
+              TITLE="GitHub Event: $EVENT"; EMOJI="📢"; DESCRIPTION="Event triggered in $REPO" ;;
+          esac
+
+          jq -n --arg title "$TITLE" --arg url "$URL" \
+            '{text: ("*" + $title + "*\n" + $url)}' > gchat.json
+
+          jq -n --arg title "$TITLE" --arg emoji "$EMOJI" --arg repo "$REPO" \
+                --arg repo_url "$REPO_URL" --arg event "$EVENT" --arg action "$ACTION" \
+                --arg user "$USER_LOGIN" --arg number "$NUMBER" --arg url "$URL" \
+                --arg state "$STATE" --arg desc "$DESCRIPTION" --arg actor "$ACTOR" '
+            {
+              text: $title,
+              blocks: [
+                {type: "header", text: {type: "plain_text", text: ($emoji + " " + $title)[0:150]}},
+                {type: "section", fields: [
+                  {type: "mrkdwn", text: ("*Repository:*\n<" + $repo_url + "|" + $repo + ">")},
+                  {type: "mrkdwn", text: ("*Event:*\n" + $event)},
+                  {type: "mrkdwn", text: ("*Author:*\n" + $user)},
+                  {type: "mrkdwn", text: ("*Action:*\n" + $action)},
+                  {type: "mrkdwn", text: ("*Number:*\n<" + $url + "|#" + $number + ">")},
+                  {type: "mrkdwn", text: ("*State:*\n" + $state)}
+                ]},
+                {type: "section", text: {type: "mrkdwn", text: $desc}},
+                {type: "actions", elements: [
+                  {type: "button", text: {type: "plain_text", text: "View on GitHub", emoji: true}, url: $url, style: "primary"},
+                  {type: "button", text: {type: "plain_text", text: "View Repository", emoji: true}, url: $repo_url}
+                ]},
+                {type: "context", elements: [{type: "mrkdwn", text: ("Triggered by " + $actor + " • " + $event + " event")}]}
+              ]
+            }' > slack.json
+
+      - name: Google Chat notification
+        env:
+          GOOGLE_CHAT_WEBHOOK: ${{ secrets.GOOGLE_CHAT_WEBHOOK }}
+        run: |
+          if [ -z "$GOOGLE_CHAT_WEBHOOK" ]; then echo "GOOGLE_CHAT_WEBHOOK not set, skipping"; exit 0; fi
+          curl -fsS -X POST -H 'Content-Type: application/json; charset=UTF-8' \
+            --data @gchat.json "$GOOGLE_CHAT_WEBHOOK" > /dev/null
+
+      - name: Slack notification
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+        run: |
+          if [ -z "$SLACK_BOT_TOKEN" ] || [ -z "$SLACK_CHANNEL_ID" ]; then echo "Slack secrets not set, skipping"; exit 0; fi
+          jq --arg ch "$SLACK_CHANNEL_ID" '. + {channel: $ch}' slack.json > slack-msg.json
+          resp=$(curl -fsS -X POST https://slack.com/api/chat.postMessage \
+            -H "Authorization: Bearer $SLACK_BOT_TOKEN" \
+            -H 'Content-Type: application/json; charset=utf-8' \
+            --data @slack-msg.json)
+          if [ "$(echo "$resp" | jq -r .ok)" != "true" ]; then
+            echo "Slack API error: $(echo "$resp" | jq -r .error)"; exit 1
+          fi

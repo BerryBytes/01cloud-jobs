@@ -1,5 +1,8 @@
 name: 6. Pre-Commit Check
 
+# Self-contained: this repository is public, so it cannot call reusable
+# workflows from the private berrybytes/actions repository.
+
 on:
   push:
     branches:
@@ -14,6 +17,30 @@ on:
       - 'docs/**'
   pull_request:
     types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
 jobs:
   pre-commit-check:
-    uses: berrybytes/actions/.github/workflows/pre-commit.yaml@main
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # gitleaks scans history
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install pre-commit
+        run: |
+          python -m pip install --upgrade pip
+          pip install pre-commit
+
+      - name: Run pre-commit
+        env:
+          SKIP: stylelint # no CSS in this repo; avoids needing Node
+        run: pre-commit run --all-files --show-diff-on-failure --color always

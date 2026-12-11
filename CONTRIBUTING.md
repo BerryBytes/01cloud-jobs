@@ -29,7 +29,7 @@ Enhancement suggestions are tracked as GitHub issues. When you create an issue, 
 5. **Issue a Pull Request**: Detail your changes and wait for a review!
 
 ## Development Setup
-- Install [Go 1.25.0+](https://golang.org/doc/install)
+- Install [Go 1.27.5+](https://golang.org/doc/install)
 - Install [pre-commit](https://pre-commit.com/)
 - Set up GCP Authentication if testing datastore functionality: `gcloud auth application-default login`
 

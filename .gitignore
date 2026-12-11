@@ -1,6 +1,5 @@
 .env
 .idea
-*.sum
 data
 config
 01cloud-jobs

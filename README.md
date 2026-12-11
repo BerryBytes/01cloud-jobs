@@ -17,6 +17,7 @@ This project exists to streamline container log management — ensuring job logs
 - [Installation](#installation)
 - [Running Locally](#running-locally)
 - [Deployment](#deployment)
+- [Spec-Driven Development](#spec-driven-development)
 - [Contributing](#contributing)
 - [Security](#security)
 - [License](#license)
@@ -36,7 +37,7 @@ This project exists to streamline container log management — ensuring job logs
 
 Before running `01cloud-jobs`, ensure the following are in place:
 
-- **Go 1.21.0+**
+- **Go 1.27.5+**
 - **Google Cloud Platform (GCP)** — A GCP project with Datastore access configured.
 - **Kubernetes Environment** — A local or remote kubeconfig, or in-cluster service account credentials.
 
@@ -78,6 +79,10 @@ Provide your kubeconfig path explicitly:
 ./01cloud-jobs --kubeconfig=$HOME/.kube/config
 ```
 
+> **GKE:** client-go no longer bundles the GCP auth plugin. For GKE kubeconfigs, install
+> [`gke-gcloud-auth-plugin`](https://cloud.google.com/kubernetes-engine/docs/how-to/cluster-access-for-kubectl#install_plugin)
+> (`gcloud components install gke-gcloud-auth-plugin`).
+
 ### Inside the Cluster
 
 When running inside a Kubernetes pod (using in-cluster service account tokens), the `--kubeconfig` flag can be omitted:
@@ -112,6 +117,19 @@ kubectl apply -f path/to/your-deployment.yaml
 ```
 
 > Your secrets manifest should expose `GCLOUD_PROJECT` and `GCLOUD_NAMESPACE` as environment variables, along with any GCP service account credentials required for Datastore access.
+
+---
+
+## Spec-Driven Development
+
+This project uses [GitHub Spec Kit](https://github.com/github/spec-kit) with Claude Code. Project principles live in `.specify/memory/constitution.md`, and each feature gets a folder under `specs/`.
+
+```bash
+uv tool install specify-cli   # once per machine
+claude                        # start Claude Code in the repo root
+```
+
+Then, in Claude Code: `/speckit-specify` → `/speckit-plan` → `/speckit-tasks` → `/speckit-implement` → `/speckit-converge` (optional: `/speckit-clarify`, `/speckit-checklist`, `/speckit-analyze`).
 
 ---
 
